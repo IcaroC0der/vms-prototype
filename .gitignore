@@ -1,0 +1,6 @@
+node_modules/
+vms.db*
+storage/recordings/
+storage/snapshots/
+.env
+.DS_Store

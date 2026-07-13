@@ -1,0 +1,20 @@
+{
+  "name": "vms-prototype",
+  "version": "0.1.0",
+  "description": "Prototipo de VMS simples: stream ao vivo, snapshot e gravacao de cameras RTSP",
+  "main": "src/server.js",
+  "scripts": {
+    "dev": "node src/server.js",
+    "start": "node src/server.js",
+    "db:migrate": "prisma migrate dev",
+    "db:push": "prisma db push"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "better-sqlite3": "^12.11.1",
+    "express": "^5.2.1",
+    "uuid": "^14.0.1"
+  }
+}
