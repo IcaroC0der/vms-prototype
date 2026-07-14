@@ -1,80 +1,111 @@
-const { spawn } = require('child_process');
+const crypto = require('crypto');
 
 /**
- * Monta a URL RTSP completa a partir dos dados do dispositivo.
- * Suporta URLs de teste locais (para desenvolvimento sem camera fisica):
- * se rtspPath comecar com "test://", usa uma fonte sintetica do FFmpeg.
+ * Cliente HTTP para cameras IP.
+ * Suporta autenticacao Basic e Digest (MD5), as duas mais comuns em cameras.
+ * Dispositivos com snapshot_path "test://demo" usam a fonte sintetica local.
  */
-function buildRtspUrl(device) {
-  if (device.rtsp_path.startsWith('test://')) {
-    return device.rtsp_path; // tratado pelos servicos como fonte sintetica
-  }
-  const auth = device.username
-    ? `${encodeURIComponent(device.username)}:${encodeURIComponent(device.password || '')}@`
-    : '';
-  const path = device.rtsp_path.startsWith('/') ? device.rtsp_path : `/${device.rtsp_path}`;
-  return `rtsp://${auth}${device.ip_address}:${device.port}${path}`;
+
+function isTest(device) {
+  return device.snapshot_path.startsWith('test://');
+}
+
+function buildUrl(device, targetPath) {
+  const path = targetPath.startsWith('/') ? targetPath : `/${targetPath}`;
+  return `http://${device.ip_address}:${device.port}${path}`;
+}
+
+function basicHeader(device) {
+  const token = Buffer.from(`${device.username}:${device.password || ''}`).toString('base64');
+  return `Basic ${token}`;
+}
+
+function md5(s) {
+  return crypto.createHash('md5').update(s).digest('hex');
 }
 
 /**
- * Retorna os argumentos de input do FFmpeg para o dispositivo.
- * Fonte sintetica (test://) permite validar snapshot/gravacao sem camera real.
+ * Monta o header Authorization: Digest a partir do desafio WWW-Authenticate.
  */
-function inputArgs(device) {
-  const url = buildRtspUrl(device);
-  if (url.startsWith('test://')) {
-    return ['-re', '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=15'];
+function digestHeader(device, method, url, challenge) {
+  const params = {};
+  for (const m of challenge.matchAll(/(\w+)=(?:"([^"]*)"|([^\s,]+))/g)) {
+    params[m[1]] = m[2] !== undefined ? m[2] : m[3];
   }
-  return ['-rtsp_transport', 'tcp', '-i', url];
+  const uri = new URL(url).pathname + (new URL(url).search || '');
+  const nc = '00000001';
+  const cnonce = crypto.randomBytes(8).toString('hex');
+  const ha1 = md5(`${device.username}:${params.realm}:${device.password || ''}`);
+  const ha2 = md5(`${method}:${uri}`);
+  const qop = params.qop ? params.qop.split(',')[0].trim() : null;
+  const response = qop
+    ? md5(`${ha1}:${params.nonce}:${nc}:${cnonce}:${qop}:${ha2}`)
+    : md5(`${ha1}:${params.nonce}:${ha2}`);
+
+  let header = `Digest username="${device.username}", realm="${params.realm}", nonce="${params.nonce}", uri="${uri}", response="${response}"`;
+  if (params.opaque) header += `, opaque="${params.opaque}"`;
+  if (qop) header += `, qop=${qop}, nc=${nc}, cnonce="${cnonce}"`;
+  return header;
 }
 
 /**
- * Testa a conexao com a camera usando ffprobe (timeout de 10s).
+ * GET autenticado na camera. Tenta sem auth; em caso de 401,
+ * responde ao desafio (Digest ou Basic) e tenta novamente.
  */
-function testConnection(device) {
-  return new Promise((resolve) => {
-    const url = buildRtspUrl(device);
+async function cameraFetch(device, targetPath, { timeoutMs = 10000 } = {}) {
+  const url = buildUrl(device, targetPath);
+  const options = {};
+  if (timeoutMs > 0) options.signal = AbortSignal.timeout(timeoutMs);
 
-    if (url.startsWith('test://')) {
-      return resolve({ ok: true });
+  let res = await fetch(url, options);
+  if (res.status === 401 && device.username) {
+    const challenge = res.headers.get('www-authenticate') || '';
+    const auth = /^digest/i.test(challenge)
+      ? digestHeader(device, 'GET', url, challenge)
+      : basicHeader(device);
+    res.body?.cancel();
+    options.headers = { Authorization: auth };
+    res = await fetch(url, options);
+  }
+  return res;
+}
+
+/**
+ * Testa a conexao buscando o snapshot da camera.
+ */
+async function testConnection(device) {
+  if (isTest(device)) return { ok: true, contentType: 'image/png' };
+  try {
+    const res = await cameraFetch(device, device.snapshot_path, { timeoutMs: 8000 });
+    if (!res.ok) {
+      res.body?.cancel();
+      return { ok: false, error: `HTTP ${res.status} ${res.statusText}` };
     }
-
-    const probe = spawn('ffprobe', [
-      '-v', 'error',
-      '-rtsp_transport', 'tcp',
-      '-select_streams', 'v:0',
-      '-show_entries', 'stream=codec_name,width,height',
-      '-of', 'json',
-      url,
-    ]);
-
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => {
-      probe.kill('SIGKILL');
-      resolve({ ok: false, error: 'Connection timeout (10s)' });
-    }, 10000);
-
-    probe.stdout.on('data', (d) => { stdout += d; });
-    probe.stderr.on('data', (d) => { stderr += d; });
-    probe.on('close', (code) => {
-      clearTimeout(timer);
-      if (code === 0) {
-        try {
-          const info = JSON.parse(stdout);
-          resolve({ ok: true, stream: info.streams && info.streams[0] });
-        } catch {
-          resolve({ ok: true });
-        }
-      } else {
-        resolve({ ok: false, error: stderr.trim().split('\n').pop() || 'Unknown error' });
-      }
-    });
-    probe.on('error', (err) => {
-      clearTimeout(timer);
-      resolve({ ok: false, error: err.message });
-    });
-  });
+    const type = res.headers.get('content-type') || '';
+    res.body?.cancel();
+    if (!type.startsWith('image/')) {
+      return { ok: false, error: `Resposta nao e imagem (content-type: ${type || 'desconhecido'})` };
+    }
+    return { ok: true, contentType: type };
+  } catch (err) {
+    return { ok: false, error: err.name === 'TimeoutError' ? 'Connection timeout (8s)' : err.message };
+  }
 }
 
-module.exports = { buildRtspUrl, inputArgs, testConnection };
+/**
+ * Busca um snapshot e retorna { buffer, contentType }.
+ */
+async function fetchSnapshot(device) {
+  if (isTest(device)) {
+    const { renderFrame } = require('./testsource');
+    return { buffer: renderFrame(), contentType: 'image/png' };
+  }
+  const res = await cameraFetch(device, device.snapshot_path, { timeoutMs: 10000 });
+  if (!res.ok) throw new Error(`Camera respondeu HTTP ${res.status}`);
+  const contentType = res.headers.get('content-type') || 'image/jpeg';
+  const buffer = Buffer.from(await res.arrayBuffer());
+  if (buffer.length === 0) throw new Error('Camera retornou imagem vazia');
+  return { buffer, contentType };
+}
+
+module.exports = { isTest, buildUrl, cameraFetch, testConnection, fetchSnapshot };

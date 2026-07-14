@@ -15,15 +15,16 @@ router.get('/', (req, res) => {
 });
 
 router.post('/', (req, res) => {
-  const { name, ip_address, port, rtsp_path, username, password } = req.body || {};
-  if (!name || !ip_address || !rtsp_path) {
-    return res.status(400).json({ error: 'name, ip_address e rtsp_path sao obrigatorios' });
+  const { name, ip_address, port, snapshot_path, mjpeg_path, username, password } = req.body || {};
+  if (!name || !ip_address || !snapshot_path) {
+    return res.status(400).json({ error: 'name, ip_address e snapshot_path sao obrigatorios' });
   }
   const device = devices.create({
     name,
     ip_address,
-    port: port ? Number(port) : 554,
-    rtsp_path,
+    port: port ? Number(port) : 80,
+    snapshot_path,
+    mjpeg_path: mjpeg_path || null,
     username,
     password,
   });
@@ -37,12 +38,13 @@ router.get('/:id', (req, res) => {
 });
 
 router.put('/:id', (req, res) => {
-  const { name, ip_address, port, rtsp_path, username, password } = req.body || {};
+  const { name, ip_address, port, snapshot_path, mjpeg_path, username, password } = req.body || {};
   const device = devices.update(req.params.id, {
     name,
     ip_address,
     port: port !== undefined ? Number(port) : undefined,
-    rtsp_path,
+    snapshot_path,
+    mjpeg_path: mjpeg_path !== undefined ? (mjpeg_path || null) : undefined,
     username,
     password,
   });
@@ -65,7 +67,7 @@ router.post('/:id/test-connection', async (req, res) => {
   devices.setStatus(device.id, result.ok ? 'online' : 'offline', checkedAt);
 
   if (result.ok) {
-    res.json({ status: 'online', stream: result.stream || null, checked_at: checkedAt });
+    res.json({ status: 'online', content_type: result.contentType || null, checked_at: checkedAt });
   } else {
     res.json({ status: 'offline', error: result.error, checked_at: checkedAt });
   }

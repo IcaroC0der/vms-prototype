@@ -1,128 +1,104 @@
-# API Spec — VMS Simples
+# API Spec — VMS Simples (HTTP)
 
 Base URL: `http://localhost:3000/api`
 
 ## Devices
 
 ### GET /devices
-Lista todos os dispositivos cadastrados.
+Lista os dispositivos cadastrados. O campo `password` nunca é retornado.
 
-Resposta 200:
 ```json
 [
   {
     "id": "uuid",
     "name": "Câmera Entrada",
     "ip_address": "192.168.0.50",
-    "port": 554,
-    "rtsp_path": "/stream1",
+    "port": 80,
+    "snapshot_path": "/snapshot.jpg",
+    "mjpeg_path": "/mjpeg",
+    "username": "admin",
     "last_status": "online",
-    "last_checked_at": "2026-07-13T10:00:00Z"
+    "last_checked_at": "2026-07-13T10:00:00Z",
+    "created_at": "2026-07-13 09:00:00"
   }
 ]
 ```
 
 ### POST /devices
-Cadastra um novo dispositivo.
+Cadastra um dispositivo. `mjpeg_path`, `username` e `password` são opcionais.
 
 Body:
 ```json
 {
   "name": "Câmera Entrada",
   "ip_address": "192.168.0.50",
-  "port": 554,
-  "rtsp_path": "/stream1",
+  "port": 80,
+  "snapshot_path": "/snapshot.jpg",
+  "mjpeg_path": "/mjpeg",
   "username": "admin",
   "password": "senha123"
 }
 ```
-
 Resposta 201: objeto do dispositivo criado.
 
-### GET /devices/:id
-Detalhes de um dispositivo.
-
-### PUT /devices/:id
-Atualiza dados de um dispositivo.
-
-### DELETE /devices/:id
-Remove um dispositivo (não remove gravações/snapshots já salvos).
+### GET /devices/:id — detalhes
+### PUT /devices/:id — atualiza (senha vazia mantém a atual)
+### DELETE /devices/:id — remove (gravações e snapshots do dispositivo são removidos do banco em cascata)
 
 ### POST /devices/:id/test-connection
-Tenta conectar via RTSP e retorna o status.
+Faz um GET no endpoint de snapshot da câmera e valida que a resposta é uma imagem.
 
-Resposta 200 (sucesso):
 ```json
-{ "status": "online", "checked_at": "2026-07-13T10:00:00Z" }
+{ "status": "online", "content_type": "image/jpeg", "checked_at": "..." }
+{ "status": "offline", "error": "HTTP 401 Unauthorized", "checked_at": "..." }
 ```
 
-Resposta 200 (falha):
-```json
-{ "status": "offline", "error": "Connection timeout", "checked_at": "2026-07-13T10:00:00Z" }
-```
-
-## Streaming
+## Ao vivo
 
 ### GET /devices/:id/stream
-Retorna o vídeo ao vivo em formato MJPEG (`multipart/x-mixed-replace; boundary=frame`). Usado diretamente como `src` de uma tag `<img>` no frontend. O backend inicia o processo FFmpeg sob demanda e o encerra quando não há mais clientes conectados a esse stream.
+Stream `multipart/x-mixed-replace` para uso direto como `src` de `<img>`.
+- Com `mjpeg_path`: proxy do MJPEG nativo da câmera.
+- Sem `mjpeg_path`: multipart sintetizado por polling de snapshots (~2 fps).
 
 ## Snapshot
 
 ### POST /devices/:id/snapshot
-Captura o frame atual da câmera e salva como imagem.
+Captura o frame atual e salva no servidor.
+
+Resposta 201:
+```json
+{ "id": "uuid", "device_id": "uuid", "captured_at": "...", "file_size_bytes": 46110 }
+```
+
+### GET /snapshots — lista (filtro opcional `?device_id=`)
+### GET /snapshots/:id/file — arquivo de imagem
+### DELETE /snapshots/:id — exclui arquivo e registro
+
+## Recording
+
+A gravação é feita no navegador (MediaRecorder) e enviada pronta ao servidor.
+
+### POST /devices/:id/recordings?duration_seconds=N
+Corpo: bytes do vídeo (`Content-Type: video/webm`, limite 500 MB).
 
 Resposta 201:
 ```json
 {
-  "id": "uuid",
+  "recording_id": "uuid",
   "device_id": "uuid",
-  "file_path": "/storage/snapshots/.../captura.jpg",
-  "captured_at": "2026-07-13T10:00:00Z"
+  "started_at": "...",
+  "duration_seconds": 12,
+  "file_size_bytes": 100000
 }
 ```
 
-### GET /snapshots
-Lista snapshots salvos. Aceita filtro opcional `?device_id=`.
-
-### GET /snapshots/:id/file
-Retorna o arquivo de imagem (para exibição/download).
-
-## Recording
-
-### POST /devices/:id/recording/start
-Inicia a gravação da câmera.
-
-Resposta 201:
-```json
-{ "recording_id": "uuid", "device_id": "uuid", "started_at": "2026-07-13T10:00:00Z" }
-```
-
-### POST /devices/:id/recording/stop
-Para a gravação em andamento para aquele dispositivo.
-
-Resposta 200:
-```json
-{ "recording_id": "uuid", "ended_at": "2026-07-13T10:05:40Z", "duration_seconds": 340 }
-```
-
-### GET /devices/:id/recording/status
-Verifica se há gravação ativa para o dispositivo.
-
-Resposta 200:
-```json
-{ "is_recording": true, "recording_id": "uuid", "started_at": "2026-07-13T10:00:00Z" }
-```
-
-### GET /recordings
-Lista gravações salvas. Aceita filtro opcional `?device_id=`.
-
-### GET /recordings/:id/file
-Retorna/faz stream do arquivo de vídeo gravado (para reprodução ou download).
+### GET /recordings — lista (filtro opcional `?device_id=`)
+### GET /recordings/:id/file — arquivo de vídeo (reprodução/download)
+### DELETE /recordings/:id — exclui arquivo e registro
 
 ## Erros
 
-Todos os endpoints seguem o padrão:
 ```json
 { "error": "mensagem descritiva" }
 ```
-Com os códigos HTTP apropriados (400, 404, 409, 500).
+Códigos: 400 (dados inválidos), 404 (não encontrado), 502 (câmera inacessível), 500 (erro interno).

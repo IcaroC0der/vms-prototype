@@ -170,8 +170,9 @@
       <div class="form-grid">
         <div class="field"><label for="f-name">Nome</label><input id="f-name" placeholder="Câmera Entrada"></div>
         <div class="field"><label for="f-ip">Endereço IP</label><input id="f-ip" placeholder="192.168.0.50"></div>
-        <div class="field"><label for="f-port">Porta</label><input id="f-port" type="number" value="554"></div>
-        <div class="field"><label for="f-path">Caminho RTSP</label><input id="f-path" placeholder="/stream1"></div>
+        <div class="field"><label for="f-port">Porta HTTP</label><input id="f-port" type="number" value="80"></div>
+        <div class="field"><label for="f-snap">Caminho do snapshot</label><input id="f-snap" placeholder="/snapshot.jpg"></div>
+        <div class="field"><label for="f-mjpeg">Caminho MJPEG (opcional)</label><input id="f-mjpeg" placeholder="/mjpeg"></div>
         <div class="field"><label for="f-user">Usuário (opcional)</label><input id="f-user" autocomplete="off"></div>
         <div class="field"><label for="f-pass">Senha (opcional)</label><input id="f-pass" type="password" autocomplete="new-password"></div>
       </div>
@@ -179,7 +180,7 @@
         <button class="btn primary" id="btn-save-device">Salvar câmera</button>
         <button class="btn" id="btn-cancel-edit" style="display:none">Cancelar edição</button>
       </div>
-      <p class="hint">Sem câmera na rede? Use o caminho <code>test://demo</code> para uma fonte de vídeo sintética de testes (IP e porta podem ser quaisquer valores).</p>
+      <p class="hint">O caminho do snapshot varia por fabricante: <code>/snapshot.jpg</code>, <code>/ISAPI/Streaming/channels/101/picture</code> (Hikvision), <code>/cgi-bin/snapshot.cgi</code> (Dahua/Intelbras). Sem MJPEG, o ao vivo usa o snapshot em loop (~2 fps). Sem câmera na rede? Use <code>test://demo</code> como caminho do snapshot para uma fonte sintética de testes.</p>
     </div>
 
     <table>
@@ -267,7 +268,7 @@ function renderDeviceRows() {
     const statusCls = d.last_status === 'online' ? 'online' : (d.last_status === 'offline' ? 'offline' : '');
     tr.innerHTML = `
       <td>${esc(d.name)}</td>
-      <td class="mono">${esc(d.ip_address)}:${d.port}${esc(d.rtsp_path)}</td>
+      <td class="mono">${esc(d.ip_address)}:${d.port}${esc(d.snapshot_path)}</td>
       <td><span class="status ${statusCls}"><span class="dot"></span>${d.last_status ? esc(d.last_status) : 'não testado'}</span></td>
       <td>
         <div class="row-actions">
@@ -306,7 +307,8 @@ $('device-rows').addEventListener('click', async (e) => {
     $('f-name').value = device.name;
     $('f-ip').value = device.ip_address;
     $('f-port').value = device.port;
-    $('f-path').value = device.rtsp_path;
+    $('f-snap').value = device.snapshot_path;
+    $('f-mjpeg').value = device.mjpeg_path || '';
     $('f-user').value = device.username || '';
     $('f-pass').value = '';
     $('btn-save-device').textContent = 'Salvar alterações';
@@ -326,8 +328,8 @@ $('device-rows').addEventListener('click', async (e) => {
 function resetForm() {
   editingId = null;
   $('form-title').textContent = 'Adicionar câmera';
-  ['f-name','f-ip','f-path','f-user','f-pass'].forEach(id => $(id).value = '');
-  $('f-port').value = 554;
+  ['f-name','f-ip','f-snap','f-mjpeg','f-user','f-pass'].forEach(id => $(id).value = '');
+  $('f-port').value = 80;
   $('btn-save-device').textContent = 'Salvar câmera';
   $('btn-cancel-edit').style.display = 'none';
 }
@@ -338,13 +340,14 @@ $('btn-save-device').addEventListener('click', async () => {
   const body = {
     name: $('f-name').value.trim(),
     ip_address: $('f-ip').value.trim(),
-    port: Number($('f-port').value) || 554,
-    rtsp_path: $('f-path').value.trim(),
+    port: Number($('f-port').value) || 80,
+    snapshot_path: $('f-snap').value.trim(),
+    mjpeg_path: $('f-mjpeg').value.trim() || null,
     username: $('f-user').value.trim() || undefined,
     password: $('f-pass').value || undefined,
   };
-  if (!body.name || !body.ip_address || !body.rtsp_path) {
-    return toast('Preencha nome, IP e caminho RTSP');
+  if (!body.name || !body.ip_address || !body.snapshot_path) {
+    return toast('Preencha nome, IP e caminho do snapshot');
   }
   try {
     if (editingId) {
@@ -389,10 +392,10 @@ function attachStream() {
   img.style.display = 'block';
   img.src = `/api/devices/${device.id}/stream?t=${Date.now()}`;
   $('osd-name').textContent = device.name;
-  refreshRecStatus();
 }
 
 $('live-device').addEventListener('change', (e) => {
+  if (isRecording && recorder) recorder.stop();
   currentDeviceId = e.target.value;
   attachStream();
 });
@@ -408,13 +411,11 @@ $('btn-snapshot').addEventListener('click', async () => {
   btn.disabled = false;
 });
 
-async function refreshRecStatus() {
-  if (!currentDeviceId) return;
-  try {
-    const s = await api(`/devices/${currentDeviceId}/recording/status`);
-    setRecUI(s.is_recording);
-  } catch {}
-}
+// ---- gravacao no navegador (canvas + MediaRecorder) ----
+let recorder = null;
+let recChunks = [];
+let recStartMs = 0;
+let recTimer = null;
 
 function setRecUI(recording) {
   isRecording = recording;
@@ -429,22 +430,67 @@ function setRecUI(recording) {
   }
 }
 
-$('btn-rec').addEventListener('click', async () => {
-  if (!currentDeviceId) return toast('Nenhuma câmera selecionada');
-  const btn = $('btn-rec');
-  btn.disabled = true;
+function startRecording() {
+  const img = $('live-img');
+  if (!img.naturalWidth) return toast('Aguarde o vídeo carregar antes de gravar');
+
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext('2d');
+
+  // copia o frame atual do <img> para o canvas ~10x por segundo
+  recTimer = setInterval(() => {
+    try { ctx.drawImage(img, 0, 0, canvas.width, canvas.height); } catch {}
+  }, 100);
+
+  const stream = canvas.captureStream(10);
+  const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+    ? 'video/webm;codecs=vp9' : 'video/webm';
+  recorder = new MediaRecorder(stream, { mimeType: mime });
+  recChunks = [];
+  recorder.ondataavailable = (e) => { if (e.data.size) recChunks.push(e.data); };
+  recorder.onstop = uploadRecording;
+  recorder.start(1000);
+  recStartMs = Date.now();
+  setRecUI(true);
+  toast('Gravação iniciada');
+}
+
+async function uploadRecording() {
+  clearInterval(recTimer);
+  const blob = new Blob(recChunks, { type: 'video/webm' });
+  const duration = Math.round((Date.now() - recStartMs) / 1000);
+  recChunks = [];
+  setRecUI(false);
+  if (!blob.size) return toast('Gravação vazia');
   try {
-    if (isRecording) {
-      const r = await api(`/devices/${currentDeviceId}/recording/stop`, { method: 'POST' });
-      toast(`Gravação salva (${r.duration_seconds ?? '?'}s)`);
-      setRecUI(false);
-    } else {
-      await api(`/devices/${currentDeviceId}/recording/start`, { method: 'POST' });
-      toast('Gravação iniciada');
-      setRecUI(true);
-    }
-  } catch (err) { toast(err.message); }
-  btn.disabled = false;
+    const r = await fetch(`/api/devices/${currentDeviceId}/recordings?duration_seconds=${duration}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'video/webm' },
+      body: blob,
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || 'Falha ao salvar');
+    toast(`Gravação salva (${duration}s)`);
+  } catch (err) {
+    // fallback: se o upload falhar, baixa o arquivo direto no dispositivo
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `gravacao-${new Date().toISOString().replace(/[:.]/g, '-')}.webm`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast('Falha ao enviar ao servidor; arquivo baixado localmente (' + err.message + ')');
+  }
+}
+
+$('btn-rec').addEventListener('click', () => {
+  if (!currentDeviceId) return toast('Nenhuma câmera selecionada');
+  if (isRecording && recorder) {
+    recorder.stop();
+  } else {
+    startRecording();
+  }
 });
 
 // ---- gravações ----

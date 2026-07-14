@@ -1,49 +1,30 @@
-const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { snapshots } = require('../db/client');
-const { inputArgs } = require('./camera');
+const { fetchSnapshot } = require('./camera');
 
 const STORAGE_PATH = process.env.STORAGE_PATH || path.join(__dirname, '../../storage');
 
+const EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
+
 /**
- * Captura um frame unico da camera e salva como JPEG.
+ * Busca o frame atual via HTTP e salva no armazenamento local.
  */
-function capture(device) {
-  return new Promise((resolve, reject) => {
-    const dir = path.join(STORAGE_PATH, 'snapshots', device.id);
-    fs.mkdirSync(dir, { recursive: true });
+async function capture(device) {
+  const { buffer, contentType } = await fetchSnapshot(device);
 
-    const filename = `${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
-    const filePath = path.join(dir, filename);
+  const dir = path.join(STORAGE_PATH, 'snapshots', device.id);
+  fs.mkdirSync(dir, { recursive: true });
 
-    const args = [...inputArgs(device), '-vframes', '1', '-q:v', '2', '-y', filePath];
-    const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  const ext = EXT[contentType.split(';')[0].trim()] || 'jpg';
+  const filename = `${new Date().toISOString().replace(/[:.]/g, '-')}.${ext}`;
+  const filePath = path.join(dir, filename);
+  fs.writeFileSync(filePath, buffer);
 
-    let stderr = '';
-    const timer = setTimeout(() => {
-      proc.kill('SIGKILL');
-      reject(new Error('Snapshot timeout (15s)'));
-    }, 15000);
-
-    proc.stderr.on('data', (d) => { stderr += d; });
-    proc.on('close', (code) => {
-      clearTimeout(timer);
-      if (code !== 0 || !fs.existsSync(filePath)) {
-        return reject(new Error(stderr.trim().split('\n').pop() || 'Snapshot failed'));
-      }
-      const stat = fs.statSync(filePath);
-      const snapshot = snapshots.create({
-        device_id: device.id,
-        file_path: filePath,
-        file_size_bytes: stat.size,
-      });
-      resolve(snapshot);
-    });
-    proc.on('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
+  return snapshots.create({
+    device_id: device.id,
+    file_path: filePath,
+    file_size_bytes: buffer.length,
   });
 }
 

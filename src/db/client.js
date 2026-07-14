@@ -12,8 +12,9 @@ db.exec(`
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     ip_address TEXT NOT NULL,
-    port INTEGER NOT NULL DEFAULT 554,
-    rtsp_path TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 80,
+    snapshot_path TEXT NOT NULL,
+    mjpeg_path TEXT,
     username TEXT,
     password TEXT,
     last_status TEXT,
@@ -44,22 +45,23 @@ db.exec(`
 const devices = {
   list: () => db.prepare('SELECT * FROM devices ORDER BY created_at ASC').all(),
   get: (id) => db.prepare('SELECT * FROM devices WHERE id = ?').get(id),
-  create({ name, ip_address, port, rtsp_path, username, password }) {
+  create({ name, ip_address, port, snapshot_path, mjpeg_path, username, password }) {
     const id = randomUUID();
-    db.prepare(`INSERT INTO devices (id, name, ip_address, port, rtsp_path, username, password)
-                VALUES (?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, name, ip_address, port ?? 554, rtsp_path, username ?? null, password ?? null);
+    db.prepare(`INSERT INTO devices (id, name, ip_address, port, snapshot_path, mjpeg_path, username, password)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, name, ip_address, port ?? 80, snapshot_path, mjpeg_path ?? null, username ?? null, password ?? null);
     return devices.get(id);
   },
   update(id, data) {
     const cur = devices.get(id);
     if (!cur) return null;
-    db.prepare(`UPDATE devices SET name=?, ip_address=?, port=?, rtsp_path=?, username=?, password=? WHERE id=?`)
+    db.prepare(`UPDATE devices SET name=?, ip_address=?, port=?, snapshot_path=?, mjpeg_path=?, username=?, password=? WHERE id=?`)
       .run(
         data.name ?? cur.name,
         data.ip_address ?? cur.ip_address,
         data.port ?? cur.port,
-        data.rtsp_path ?? cur.rtsp_path,
+        data.snapshot_path ?? cur.snapshot_path,
+        data.mjpeg_path !== undefined ? data.mjpeg_path : cur.mjpeg_path,
         data.username !== undefined ? data.username : cur.username,
         data.password !== undefined && data.password !== '' ? data.password : cur.password,
         id
@@ -74,15 +76,11 @@ const devices = {
 
 // ---------- Recordings ----------
 const recordings = {
-  create({ device_id, file_path, started_at }) {
+  create({ device_id, file_path, started_at, ended_at, duration_seconds, file_size_bytes }) {
     const id = randomUUID();
-    db.prepare('INSERT INTO recordings (id, device_id, file_path, started_at) VALUES (?, ?, ?, ?)')
-      .run(id, device_id, file_path, started_at);
-    return recordings.get(id);
-  },
-  finish(id, { ended_at, duration_seconds, file_size_bytes }) {
-    db.prepare('UPDATE recordings SET ended_at=?, duration_seconds=?, file_size_bytes=? WHERE id=?')
-      .run(ended_at, duration_seconds, file_size_bytes, id);
+    db.prepare(`INSERT INTO recordings (id, device_id, file_path, started_at, ended_at, duration_seconds, file_size_bytes)
+                VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, device_id, file_path, started_at, ended_at ?? null, duration_seconds ?? null, file_size_bytes ?? null);
     return recordings.get(id);
   },
   get: (id) => db.prepare('SELECT * FROM recordings WHERE id = ?').get(id),

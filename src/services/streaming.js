@@ -1,108 +1,78 @@
-const { spawn } = require('child_process');
-const { inputArgs } = require('./camera');
+const { isTest, cameraFetch, fetchSnapshot } = require('./camera');
 
 /**
- * Streaming MJPEG sob demanda.
- * Mantem um processo FFmpeg por camera, compartilhado entre todos os
- * clientes conectados. Quando o ultimo cliente desconecta, o processo
- * e encerrado apos um curto periodo de tolerancia.
+ * Live view sem FFmpeg, com endpoint unico para o frontend:
+ * - Se a camera tem mjpeg_path: faz proxy direto do stream MJPEG dela.
+ * - Se nao tem (ou e fonte de teste): sintetiza um multipart buscando
+ *   snapshots em loop (~2 fps), suficiente para monitoramento.
  */
 
 const BOUNDARY = 'vmsframe';
-const streams = new Map(); // deviceId -> { proc, clients: Set<res>, buffer, killTimer }
+const POLL_INTERVAL_MS = 33;
 
-function startFfmpeg(device) {
-  const args = [
-    ...inputArgs(device),
-    '-f', 'mjpeg',
-    '-q:v', '7',
-    '-r', '10',
-    '-an',
-    'pipe:1',
-  ];
-  return spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-}
-
-function broadcastFrame(entry, frame) {
-  const head = Buffer.from(
-    `--${BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`
-  );
-  const tail = Buffer.from('\r\n');
-  for (const res of entry.clients) {
-    res.write(head);
-    res.write(frame);
-    res.write(tail);
-  }
-}
-
-/**
- * Extrai frames JPEG completos (SOI 0xFFD8 ... EOI 0xFFD9) do buffer.
- */
-function extractFrames(entry, chunk) {
-  entry.buffer = Buffer.concat([entry.buffer, chunk]);
-  let start;
-  while ((start = entry.buffer.indexOf(Buffer.from([0xff, 0xd8]))) !== -1) {
-    const end = entry.buffer.indexOf(Buffer.from([0xff, 0xd9]), start + 2);
-    if (end === -1) break;
-    const frame = entry.buffer.subarray(start, end + 2);
-    entry.buffer = entry.buffer.subarray(end + 2);
-    broadcastFrame(entry, frame);
-  }
-  // protecao contra buffer crescer sem achar frames validos
-  if (entry.buffer.length > 5 * 1024 * 1024) entry.buffer = Buffer.alloc(0);
-}
-
-function ensureStream(device) {
-  let entry = streams.get(device.id);
-  if (entry) {
-    if (entry.killTimer) {
-      clearTimeout(entry.killTimer);
-      entry.killTimer = null;
-    }
-    return entry;
-  }
-
-  const proc = startFfmpeg(device);
-  entry = { proc, clients: new Set(), buffer: Buffer.alloc(0), killTimer: null };
-  streams.set(device.id, entry);
-
-  proc.stdout.on('data', (chunk) => extractFrames(entry, chunk));
-  proc.on('close', () => {
-    for (const res of entry.clients) res.end();
-    streams.delete(device.id);
-  });
-  return entry;
-}
-
-function stopIfIdle(deviceId) {
-  const entry = streams.get(deviceId);
-  if (!entry || entry.clients.size > 0) return;
-  entry.killTimer = setTimeout(() => {
-    if (entry.clients.size === 0) entry.proc.kill('SIGKILL');
-  }, 5000);
-}
-
-/**
- * Conecta um cliente HTTP ao stream MJPEG da camera.
- */
-function attachClient(device, res) {
-  const entry = ensureStream(device);
+function writeHead(res, contentType) {
   res.writeHead(200, {
-    'Content-Type': `multipart/x-mixed-replace; boundary=${BOUNDARY}`,
+    'Content-Type': contentType,
     'Cache-Control': 'no-cache, no-store',
     Connection: 'close',
     Pragma: 'no-cache',
   });
-  entry.clients.add(res);
-  res.on('close', () => {
-    entry.clients.delete(res);
-    stopIfIdle(device.id);
-  });
 }
 
-function shutdownAll() {
-  for (const entry of streams.values()) entry.proc.kill('SIGKILL');
-  streams.clear();
+/**
+ * Proxy do MJPEG nativo da camera para o cliente.
+ */
+async function proxyMjpeg(device, res) {
+  const upstream = await cameraFetch(device, device.mjpeg_path, { timeoutMs: 0 });
+  if (!upstream.ok || !upstream.body) {
+    res.status(502).json({ error: `Camera respondeu HTTP ${upstream.status} no stream MJPEG` });
+    upstream.body?.cancel();
+    return;
+  }
+  writeHead(res, upstream.headers.get('content-type') || `multipart/x-mixed-replace; boundary=${BOUNDARY}`);
+
+  const { Readable } = require('stream');
+  const nodeStream = Readable.fromWeb(upstream.body);
+  res.on('close', () => nodeStream.destroy());
+  nodeStream.pipe(res);
 }
 
-module.exports = { attachClient, shutdownAll };
+/**
+ * Multipart sintetizado por polling de snapshots.
+ */
+function pollSnapshots(device, res) {
+  writeHead(res, `multipart/x-mixed-replace; boundary=${BOUNDARY}`);
+  let closed = false;
+  res.on('close', () => { closed = true; });
+
+  (async () => {
+    while (!closed) {
+      const started = Date.now();
+      try {
+        const { buffer, contentType } = await fetchSnapshot(device);
+        if (closed) break;
+        res.write(`--${BOUNDARY}\r\nContent-Type: ${contentType}\r\nContent-Length: ${buffer.length}\r\n\r\n`);
+        res.write(buffer);
+        res.write('\r\n');
+      } catch {
+        // camera indisponivel no momento: aguarda e tenta de novo
+      }
+      const wait = Math.max(0, POLL_INTERVAL_MS - (Date.now() - started));
+      await new Promise((r) => setTimeout(r, wait));
+    }
+    res.end();
+  })();
+}
+
+function attachClient(device, res) {
+  if (!isTest(device) && device.mjpeg_path) {
+    proxyMjpeg(device, res).catch((err) => {
+      if (!res.headersSent) res.status(502).json({ error: err.message });
+      else res.end();
+    });
+  } else {
+    pollSnapshots(device, res);
+  }
+}
+
+module.exports = { attachClient };
